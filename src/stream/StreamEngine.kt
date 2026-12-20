@@ -565,10 +565,11 @@ class StreamEngine(
     }
 
     /** Controller reports go on the partially reliable channel: a late report is useless. */
-    fun sendGamepad(slot: Int, connected: Int, buttons: Int, lt: Int, rt: Int, lx: Int, ly: Int, rx: Int, ry: Int) {
+    fun sendGamepad(slot: Int, connected: Int, buttons: Int, lt: Int, rt: Int, lx: Int, ly: Int, rx: Int, ry: Int, reliable: Boolean = false) {
         if (!inputReady || closed) return
         val p = partial
-        if (p != null && p.state() == DataChannel.State.OPEN) {
+        // A controller arriving or leaving goes on the reliable channel, so it is never lost or reordered.
+        if (!reliable && p != null && p.state() == DataChannel.State.OPEN) {
             p.sendBytes(encoder.gamepad(slot, connected, buttons, lt, rt, lx, ly, rx, ry, partiallyReliable = true))
         } else {
             sendReliable(encoder.gamepad(slot, connected, buttons, lt, rt, lx, ly, rx, ry, partiallyReliable = false))
