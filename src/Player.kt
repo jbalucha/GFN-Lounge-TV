@@ -74,7 +74,7 @@ class Player(val a:Main):StreamEngine.Listener{
                 val max=cfg.optInt("rate",35)*1000
                 val codec=cfg.optString("codec","AUTO")
                 val r=LaunchRequest(id,w,h,fps,8,!web && mode!=0,Nvidia.locale,"en-US",title,owned,
-                    route=if(h>=2160)Route.TV else Route.WEB,codec=codec,maxKbps=max,userAge=age)
+                    route=Route.WEB,codec=codec,maxKbps=max,userAge=age)
                 a.ending?.takeIf{it.isActive}?.let{previous->
                     a.emit("finishing")
                     if(withTimeoutOrNull(15000){previous.join();true}!=true)error(a.tr("A sessão anterior ainda está sendo encerrada.","The previous session is still ending."))
