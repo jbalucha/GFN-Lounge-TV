@@ -105,7 +105,11 @@ enum class Route {
     /** Chrome on a PC. Always streams over WebRTC, up to 1440p at 120 fps. */
     WEB,
 
-    /** The smart TV app, which is a web client too. NVIDIA lists it up to 4K at 120 fps. */
+    /**
+     * The smart TV app, which is a web client too. NVIDIA lists it up to 4K at 120 fps; asked for
+     * 4K at 120 as a Samsung TV, it granted 3840x2160 at 60. Which TV it claims to be is
+     * [Cloudmatch.tvIdentity]: a Samsung TV on Tizen unless the TV holds an override.
+     */
     TV,
 
     /** The PC app's list of sizes, with the stream still asked for over WebRTC. */
@@ -184,21 +188,29 @@ class Cloudmatch(private val http:okhttp3.OkHttpClient=Nvidia.http, private val 
     /** How this session was asked for. Follow-up calls must look like the same client. */
     @Volatile private var route = Route.WEB
 
+    /**
+     * The TV identity of this session, read when it is asked for, claimed or checked, and kept for
+     * every later call, the end included, so an edited override only reaches the next session.
+     */
+    @Volatile private var tv: TvIdentity? = null
+    private fun tvNow(): TvIdentity = tv ?: tvIdentity().also { tv = it }
+
     private fun headers(b: Request.Builder, t: String, origin: Boolean, asked: Route? = null): Request.Builder {
         val route = asked ?: this.route
         val web = route == Route.WEB || route == Route.TV
-        b.header("User-Agent", when(route){Route.TV -> TV_UA; Route.DESKTOP -> "GFN-PC/22.0 (Android-Generic-TV 14) PGC/3.8 (6.36.38319306) okhttp/4.12.0"; else -> BROWSER_UA})
+        val tv = if (route == Route.TV) tvNow() else null
+        b.header("User-Agent", tv?.ua ?: if (route == Route.DESKTOP) "GFN-PC/22.0 (Android-Generic-TV 14) PGC/3.8 (6.36.38319306) okhttp/4.12.0" else BROWSER_UA)
             .header("Authorization", "GFNJWT $t")
             .header("Content-Type", "application/json")
-            .header("nv-browser-type", "CHROME")
+            .header("nv-browser-type", tv?.browser ?: "CHROME")
             .header("nv-client-id", clientId)
             .header("nv-client-streamer", if (web) "WEBRTC" else "NVIDIA-CLASSIC")
             .header("nv-client-type", if (web) "BROWSER" else "NATIVE")
             .header("nv-client-version", VERSION)
-            .header("nv-device-make", if (route == Route.TV) "LG" else "UNKNOWN")
-            .header("nv-device-model", "UNKNOWN")
-            .header("nv-device-os", if (route == Route.TV) "WEBOS" else "WINDOWS")
-            .header("nv-device-type", if (route == Route.TV) "TV" else "DESKTOP")
+            .header("nv-device-make", tv?.make ?: "UNKNOWN")
+            .header("nv-device-model", tv?.model ?: "UNKNOWN")
+            .header("nv-device-os", tv?.os ?: "WINDOWS")
+            .header("nv-device-type", tv?.type ?: "DESKTOP")
             .header("x-device-id", deviceId)
         if (origin) {
             b.header("Origin", "https://play.geforcenow.com").header("Referer", "https://play.geforcenow.com/")
@@ -289,6 +301,7 @@ class Cloudmatch(private val http:okhttp3.OkHttpClient=Nvidia.http, private val 
                        wait:suspend(Long)->Unit={delay(it)}): CloudSession = io {
         if ((r.appId.toIntOrNull() ?: 0) <= 0) throw SessionException("This game can't be launched from here yet.")
         route = r.route
+        tv = tvIdentity()
         val base = streamingBase.trimEnd('/')
         val url = "$base/v2/session?keyboardLayout=${r.keyboard}&languageCode=${r.language}"
         val t=token()
@@ -320,6 +333,7 @@ class Cloudmatch(private val http:okhttp3.OkHttpClient=Nvidia.http, private val 
      */
     suspend fun peek(active: ActiveSession, route: Route): CloudSession? = io {
         this.route = route
+        tv = tvIdentity()
         val base = "https://${active.serverHost ?: hostOf(active.streamingBase)}"
         try {
             parse(send(headers(Request.Builder().url("$base/v2/session/${active.sessionId}"), token(), false).build()), base)
@@ -403,6 +417,7 @@ class Cloudmatch(private val http:okhttp3.OkHttpClient=Nvidia.http, private val 
     suspend fun claim(active:ActiveSession,r:LaunchRequest):CloudSession=io {
         if(active.appId!=r.appId || !usable(active.sessionId))throw SessionException("Game mismatch")
         route=r.route
+        tv=tvIdentity()
         val id=active.sessionId
         val t=token()
         val zone=active.streamingBase.trimEnd('/')
@@ -565,7 +580,11 @@ class Cloudmatch(private val http:okhttp3.OkHttpClient=Nvidia.http, private val 
         return this
     }
 
-    private fun platform(r: LaunchRequest) = if (r.route == Route.NATIVE || r.route == Route.DESKTOP) "windows" else "browser"
+    private fun platform(r: LaunchRequest) = when (r.route) {
+        Route.NATIVE, Route.DESKTOP -> "windows"
+        Route.TV -> tvNow().platform
+        else -> "browser"
+    }
 
     private fun createBody(r: LaunchRequest,netId:String?): JSONObject {
         val monitor = monitor(r)
@@ -786,7 +805,34 @@ class Cloudmatch(private val http:okhttp3.OkHttpClient=Nvidia.http, private val 
     companion object {
         private const val BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
         private const val VERSION = "2.0.88.129"
-        private const val TV_UA = "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 WebAppManager"
+
+        /**
+         * Which smart TV [Route.TV] claims to be. NVIDIA's web client, which the Samsung app runs, sends
+         * the OS as TIZEN, the type as TV and the model as "<chip code>-<model year>", read from the
+         * TV's model code and Smart Hub version; the year is what decides HEVC there.
+         */
+        class TvIdentity(val ua: String, val make: String, val model: String, val os: String,
+                         val type: String, val browser: String, val platform: String) {
+            override fun toString() = "$make $os $type $model, browser $browser, platform $platform"
+        }
+        private val SAMSUNG = TvIdentity(
+            ua = "Mozilla/5.0 (SMART-TV; LINUX; Tizen 7.0) AppleWebKit/537.36 (KHTML, like Gecko) 94.0.4606.31/7.0 TV Safari/537.36",
+            make = "SAMSUNG", model = "PONTUSM-2023", os = "TIZEN", type = "TV", browser = "CHROME", platform = "browser")
+        private var tvFile: java.io.File? = null
+
+        /**
+         * The Samsung identity, with any field replaced from tv-identity.json in the app's external
+         * files folder (keys ua, make, model, os, type, browser, platform), so other values can be
+         * tried without a new build. A field that is not a string of printable ASCII up to 256
+         * characters keeps the Samsung value, so a bad file can never break a request.
+         */
+        fun tvIdentity(): TvIdentity {
+            val o = runCatching { tvFile?.takeIf { it.isFile && it.length() <= 4096 }?.readText()?.let(::JSONObject) }.getOrNull() ?: return SAMSUNG
+            fun f(k: String, d: String) = (o.opt(k) as? String)?.trim()
+                ?.takeIf { v -> v.isNotEmpty() && v.length <= 256 && v.all { it in ' '..'~' } } ?: d
+            return TvIdentity(f("ua", SAMSUNG.ua), f("make", SAMSUNG.make), f("model", SAMSUNG.model), f("os", SAMSUNG.os),
+                f("type", SAMSUNG.type), f("browser", SAMSUNG.browser), f("platform", SAMSUNG.platform))
+        }
         private val JSON = "application/json".toMediaType()
 
         private var prefs: android.content.SharedPreferences? = null
@@ -795,6 +841,7 @@ class Cloudmatch(private val http:okhttp3.OkHttpClient=Nvidia.http, private val 
         fun init(context: android.content.Context) {
             // The account file already holds the device id the session list is asked with.
             prefs = context.applicationContext.getSharedPreferences("account", android.content.Context.MODE_PRIVATE)
+            tvFile = context.applicationContext.getExternalFilesDir(null)?.let { java.io.File(it, "tv-identity.json") }
         }
 
         private fun stableId(key: String): String {
