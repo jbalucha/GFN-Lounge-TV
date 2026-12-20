@@ -27,10 +27,16 @@ object VideoOutput {
         set(value) {
             field = value
             generation++
+            ref = SurfaceRef(value, generation)
         }
 
     /** Bumped whenever the surface changes, so the decoder knows to start over. */
     @Volatile var generation = 0
+        private set
+
+    /** The surface and its generation, read together so the two never disagree. */
+    class SurfaceRef(val surface: Surface?, val generation: Int)
+    @Volatile var ref = SurfaceRef(null, 0)
         private set
 
     /** Asks the server for a fresh key frame (set by the running engine). */
@@ -247,6 +253,32 @@ class SurfaceDecoder(private val mime: String, private val codecName: String) : 
      */
     @Volatile private var outputFailed = false
 
+    /** MediaTek only: which format of [LADDER] the codec started with, and where to start next time. */
+    private val mtk = "mtk" in codecName.lowercase() || "mediatek" in codecName.lowercase()
+    private var rung = 0
+    private var nextRung = 0
+    /** Whether the running codec was given the adaptive-playback size hints, and the size it started at. */
+    private var adaptive = true
+    private var startedWidth = 0
+    private var startedHeight = 0
+    /**
+     * One per started codec. Its output thread counts pictures here, so a thread left over from
+     * an earlier codec can never count for the current one.
+     */
+    private class Attempt {
+        @Volatile var frames = 0L
+        @Volatile var confirmed = 0L
+    }
+    @Volatile private var attempt = Attempt()
+    private val outFrames: Long get() = attempt.frames
+    /** MediaTek: when a codec that has shown nothing yet counts as failed. */
+    private var pictureDeadlineNs = 0L
+    private val caps by lazy {
+        runCatching {
+            MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos.first { it.name == codecName }.getCapabilitiesForType(mime)
+        }.getOrNull()
+    }
+
     /** presentation time (µs) -> when decoding started (ns) and the frame's capture time (ns). */
     private val pending = ConcurrentHashMap<Long, LongArray>()
     private var lastPts = 0L
@@ -288,32 +320,64 @@ class SurfaceDecoder(private val mime: String, private val codecName: String) : 
     }
 
     private fun decodeFrame(frame: EncodedImage): VideoCodecStatus {
-        val surface = VideoOutput.surface
+        val ref = VideoOutput.ref
+        val surface = ref.surface
         if (surface == null || !surface.isValid) {
             teardown()
             needKeyframe = true
             return VideoCodecStatus.NO_OUTPUT
         }
+        val key = frame.frameType == EncodedImage.FrameType.VideoFrameKey
         if (frame.encodedWidth > 0 && frame.encodedHeight > 0) {
+            // Without the adaptive size hints a codec can't follow a new size: start it again.
+            if (key && codec != null && !adaptive &&
+                (frame.encodedWidth != startedWidth || frame.encodedHeight != startedHeight)) {
+                Log.i(TAG, "stream is now ${frame.encodedWidth}x${frame.encodedHeight}, codec started at ${startedWidth}x$startedHeight without size hints; restarting it")
+                teardown()
+                needKeyframe = true
+            }
             width = frame.encodedWidth
             height = frame.encodedHeight
         }
-        val key = frame.frameType == EncodedImage.FrameType.VideoFrameKey
         if (outputFailed) {
             // The output thread died, so this codec would take input and never show it.
             outputFailed = false
+            if (mtk && outFrames == 0L) nextRung = rung + 1
             teardown()
             needKeyframe = true
         }
-        if (codec == null || configuredGeneration != VideoOutput.generation) {
+        if (mtk && codec != null && outFrames == 0L && pictureDeadlineNs != 0L &&
+            System.nanoTime() > pictureDeadlineNs) {
+            // Started, but shows nothing: count it as a failed format.
+            Log.w(TAG, "$codecName started at rung $rung but showed no picture in ${NO_PICTURE_NS / 1_000_000} ms")
+            pictureDeadlineNs = 0L
+            nextRung = rung + 1
             teardown()
             needKeyframe = true
+        }
+        if (codec == null || configuredGeneration != ref.generation) {
+            teardown()
+            needKeyframe = true
+            if (mtk && System.nanoTime() < mtkRetryAt) return VideoCodecStatus.NO_OUTPUT
             // Start the decoder on a key frame, so it is set up for the stream's real size.
             if (!key) {
                 askKeyframe()
                 return VideoCodecStatus.NO_OUTPUT
             }
-            if (!configure(surface)) return VideoCodecStatus.ERROR
+            when (if (mtk) startMtk(ref) else if (configure(ref)) Start.OK else Start.FAILED) {
+                Start.OK -> {}
+                Start.SURFACE_CHANGED -> return VideoCodecStatus.NO_OUTPUT
+                Start.FAILED -> {
+                    if (mtk) {
+                        // Every format failed. Wait before walking the list again, rather than
+                        // asking the chip for a decoder on every key frame.
+                        Log.w(TAG, "$codecName: no format started; trying again in ${MTK_COOLDOWN_NS / 1_000_000} ms")
+                        mtkRetryAt = System.nanoTime() + MTK_COOLDOWN_NS
+                        nextRung = 0
+                    }
+                    return VideoCodecStatus.ERROR
+                }
+            }
         }
         if (needKeyframe) {
             if (!key) {
@@ -359,6 +423,8 @@ class SurfaceDecoder(private val mime: String, private val codecName: String) : 
             VideoCodecStatus.OK
         } catch (t: Throwable) {
             Log.w(TAG, "decode failed", t)
+            // Before its first picture, a codec that fails here counts as a failed format.
+            if (mtk && codec != null && outFrames == 0L) nextRung = rung + 1
             teardown()
             needKeyframe = true
             VideoCodecStatus.ERROR
@@ -377,12 +443,13 @@ class SurfaceDecoder(private val mime: String, private val codecName: String) : 
         runCatching { VideoOutput.keyframeRequester?.invoke() }
     }
 
-    private fun configure(surface: Surface): Boolean {
+    private fun configure(ref: VideoOutput.SurfaceRef): Boolean {
         var created: MediaCodec? = null
         return try {
             val c = MediaCodec.createByCodecName(codecName)
             created = c
-            configure(c, surface)
+            configure(c, ref.surface!!)
+            publish(c, ref.generation)
             true
         } catch (t: Throwable) {
             Log.e(TAG, "could not start $codecName", t)
@@ -437,21 +504,143 @@ class SurfaceDecoder(private val mime: String, private val codecName: String) : 
         }
         c.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
         c.start()
+    }
+
+    private enum class Start { OK, SURFACE_CHANGED, FAILED }
+
+    /**
+     * MediaTek's TV decoders (MT5896 and kin) refuse some of the settings above at start(): the
+     * driver answers "busy" and the codec reports NO_MEMORY, on every attempt. Walk from the full
+     * format to a plain one, a fresh codec each time, and log what each attempt said, so the log
+     * names the setting the chip refuses.
+     */
+    private fun startMtk(ref: VideoOutput.SurfaceRef): Start {
+        val ladder = LADDER
+        var last: Set<String>? = null
+        var i = nextRung.coerceIn(0, ladder.size)
+        while (i < ladder.size) {
+            if (VideoOutput.ref !== ref || ref.surface?.isValid != true) return Start.SURFACE_CHANGED
+            val (fmt, keys) = mtkFormat(ladder[i])
+            if (keys == last) { i++; continue }
+            last = keys
+            var c: MediaCodec? = null
+            var stage = "create"
+            try {
+                c = MediaCodec.createByCodecName(codecName)
+                stage = "configure"
+                c.configure(fmt, ref.surface, null, 0)
+                c.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+                stage = "start"
+                c.start()
+                if (VideoOutput.ref !== ref) {
+                    runCatching { c.stop() }
+                    runCatching { c.release() }
+                    return Start.SURFACE_CHANGED
+                }
+                rung = i
+                nextRung = i
+                adaptive = "max" in keys
+                startedWidth = width
+                startedHeight = height
+                Log.i(TAG, "started $codecName at rung $i, ${width}x$height, ${mode()}, with ${keys.sorted()}, operating rate $mtkRate")
+                publish(c, ref.generation)
+                return Start.OK
+            } catch (t: Throwable) {
+                val why = (t as? MediaCodec.CodecException)?.let {
+                    "errorCode=${it.errorCode} transient=${it.isTransient} recoverable=${it.isRecoverable} ${it.diagnosticInfo}"
+                } ?: t.toString()
+                val released = c?.let { runCatching { it.release() }.exceptionOrNull()?.let { e -> "release threw $e" } ?: "released" } ?: "no codec"
+                Log.w(TAG, "$codecName rung $i with ${keys.sorted()} failed at $stage: $why; $released")
+                runCatching { Thread.sleep(RUNG_PAUSE_MS) }
+                i++
+            }
+        }
+        return Start.FAILED
+    }
+
+    private fun mode() = if (VideoOutput.texture) "low latency" else "direct"
+
+    /** The operating rate the last MediaTek format asked for, for the log. */
+    private var mtkRate = 0
+
+    /**
+     * The highest frame rate up to [want] that the codec declares it keeps at [w]x[h]. MediaTek's
+     * driver reserves decoding speed for the operating rate and frame rate at the reserved size,
+     * and answers "busy" when that is more than the chip has: 32767 fps, or 120 fps at 4K.
+     */
+    private fun sustainable(w: Int, h: Int, want: Int): Int {
+        val vc = caps?.videoCapabilities ?: return want
+        if (Build.VERSION.SDK_INT >= 29) {
+            val points = runCatching { vc.supportedPerformancePoints }.getOrNull()
+            if (!points.isNullOrEmpty()) {
+                for (r in want downTo 1) {
+                    val p = MediaCodecInfo.VideoCapabilities.PerformancePoint(w, h, r)
+                    if (points.any { it.covers(p) }) return r
+                }
+            }
+        }
+        val upper = runCatching { vc.getSupportedFrameRatesFor(w, h).upper.toInt() }.getOrNull()
+        return if (upper != null && upper > 0) minOf(want, upper) else want
+    }
+
+    /** The format of [configure] without the settings named in [drop]; also returns the ones it kept. */
+    private fun mtkFormat(drop: Set<String>): Pair<MediaFormat, Set<String>> {
+        val keys = mutableSetOf<String>()
+        val f = MediaFormat.createVideoFormat(mime, width, height)
+        var maxW = width
+        var maxH = height
+        if ("max" !in drop && caps?.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_AdaptivePlayback) == true) {
+            maxW = maxOf(width, 3840)
+            maxH = maxOf(height, 2160)
+            f.setInteger(MediaFormat.KEY_MAX_WIDTH, maxW)
+            f.setInteger(MediaFormat.KEY_MAX_HEIGHT, maxH)
+            keys += "max"
+        }
+        val cap = sustainable(maxW, maxH, if (VideoOutput.fps > 0) VideoOutput.fps else 60)
+        // Once a frame has outgrown the buffer, the room it needs is always asked for.
+        if ("input" !in drop || inputSize > 0) {
+            f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(inputSize, width * height * 3 / 4, 2 shl 20))
+            keys += "input"
+        }
+        if ("prio" !in drop) { f.setInteger(MediaFormat.KEY_PRIORITY, 0); keys += "prio" }
+        if ("fps" !in drop && VideoOutput.fps >= 60) { f.setInteger(MediaFormat.KEY_FRAME_RATE, minOf(VideoOutput.fps, cap)); keys += "fps" }
+        if ("lowlat" !in drop && Build.VERSION.SDK_INT >= 30 &&
+            caps?.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency) == true) {
+            f.setInteger(MediaFormat.KEY_LOW_LATENCY, 1); keys += "lowlat"
+        }
+        if ("vendor" !in drop) { f.setInteger("vdec-lowlatency", 1); keys += "vendor" }
+        // A rate the chip can keep, in place of the "as fast as possible" 32767 used elsewhere.
+        if ("rate" !in drop) { f.setInteger(MediaFormat.KEY_OPERATING_RATE, cap); keys += "rate" }
+        mtkRate = if ("rate" in keys) cap else 0
+        return f to keys
+    }
+
+    private fun publish(c: MediaCodec, generation: Int) {
         codec = c
-        configuredGeneration = VideoOutput.generation
+        configuredGeneration = generation
+        val a = Attempt()
+        attempt = a
+        // Armed before the first input, so a codec that never takes input is caught as well.
+        pictureDeadlineNs = if (mtk) System.nanoTime() + NO_PICTURE_NS else 0L
+        if (mtk) runCatching {
+            // Confirmation from the screen side, for the log only: these callbacks can come late.
+            c.setOnFrameRenderedListener({ _, _, _ ->
+                if (a.confirmed++ == 0L) Log.i(TAG, "$codecName: first picture confirmed on screen")
+            }, android.os.Handler(android.os.Looper.getMainLooper()))
+        }
         VideoOutput.decoderName = codecName
         running = true
         outputFailed = false
-        output = Thread({ drain(c) }, "video-out").apply {
+        output = Thread({ drain(c, a) }, "video-out").apply {
             priority = Thread.MAX_PRIORITY
             start()
         }
     }
 
-    private fun drain(c: MediaCodec) {
+    private fun drain(c: MediaCodec, a: Attempt) {
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
         try {
-            drainLoop(c)
+            drainLoop(c, a)
         } catch (t: Throwable) {
             // Never let the output thread take the app down.
             Log.w(TAG, "output thread stopped", t)
@@ -465,7 +654,7 @@ class SurfaceDecoder(private val mime: String, private val codecName: String) : 
         }
     }
 
-    private fun drainLoop(c: MediaCodec) {
+    private fun drainLoop(c: MediaCodec, a: Attempt) {
         val info = MediaCodec.BufferInfo()
         var first = true
         while (running && codec === c) {
@@ -481,13 +670,17 @@ class SurfaceDecoder(private val mime: String, private val codecName: String) : 
                     // "Fastest" stamps it with the current time instead: if a newer picture
                     // is ready before the next refresh, the screen takes the newer one and
                     // the decoder never waits.
-                    runCatching {
+                    // An empty buffer is dropped by MediaCodec rather than drawn, so it isn't a picture.
+                    val shown = runCatching {
                         c.releaseOutputBuffer(index, System.nanoTime())
-                    }
-                    VideoOutput.rendered++
-                    if (first) {
-                        first = false
-                        runCatching { VideoOutput.onFirstFrame?.invoke() }
+                    }.isSuccess && info.size > 0
+                    if (shown) {
+                        VideoOutput.rendered++
+                        a.frames++
+                        if (first) {
+                            first = false
+                            runCatching { VideoOutput.onFirstFrame?.invoke() }
+                        }
                     }
                     val times = pending.remove(info.presentationTimeUs)
                     val decodeMs = times?.let { ((System.nanoTime() - it[0]) / 1_000_000).toInt() }
@@ -534,6 +727,26 @@ class SurfaceDecoder(private val mime: String, private val codecName: String) : 
         private const val INPUT_TIMEOUT_US = 80_000L
         private const val KEYFRAME_SPACING_NS = 400_000_000L
         private const val OUTPUT_TIMEOUT_US = 20_000L
+
+        /**
+         * MediaTek: settings dropped at each step, from the full format to mime and size only. The
+         * speed hints go first, as they are what the driver refuses; the low-latency switches are
+         * kept as long as possible.
+         */
+        private val LADDER = listOf(
+            emptySet(),
+            setOf("rate", "fps"),
+            setOf("rate", "fps", "vendor"),
+            setOf("rate", "fps", "vendor", "lowlat"),
+            setOf("rate", "fps", "vendor", "lowlat", "prio"),
+            setOf("rate", "fps", "vendor", "lowlat", "prio", "max"),
+            setOf("rate", "fps", "vendor", "lowlat", "prio", "max", "input"),
+        )
+        private const val RUNG_PAUSE_MS = 50L
+        private const val NO_PICTURE_NS = 2_000_000_000L
+        private const val MTK_COOLDOWN_NS = 2_000_000_000L
+        /** Kept across WebRTC's release and re-init of the decoder. */
+        @Volatile private var mtkRetryAt = 0L
     }
 }
 
