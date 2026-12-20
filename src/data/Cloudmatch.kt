@@ -646,8 +646,32 @@ class Cloudmatch(private val http:okhttp3.OkHttpClient=Nvidia.http, private val 
         }
     }
 
+    @Volatile private var lastGrant = ""
+
+    /**
+     * Diagnostics: the parts of NVIDIA's session answer that describe the stream it grants, and
+     * what the request asked for. Addresses, credentials and identifiers are left out. Logged
+     * only when they change, as the queue polls the same session again and again.
+     */
+    private fun logGrant(s: JSONObject) = runCatching {
+        val skip = Regex("(?i)connection|ice|credential|token|ip$|url|signal|hash|account|user|meta|partner|resource|sessionId|controlInfo|sessionRequestData")
+        val keep = Regex("(?i)monitor|feature|quality|resolution|stream|hdr|bitrate|codec|platform|gpu|qos|limit|reason|tier|zone|state|status|error")
+        val keys = s.keys().asSequence().toList().sorted()
+        val lines = mutableListOf("session keys: " + keys.joinToString(","))
+        for (k in keys) if (!skip.containsMatchIn(k) && keep.containsMatchIn(k)) lines += "session.$k: ${s.opt(k)}"
+        s.optJSONObject("sessionRequestData")?.let { d ->
+            for (k in listOf("clientRequestMonitorSettings", "requestedStreamingFeatures", "clientPlatformName", "clientIdentification", "sdrHdrMode"))
+                if (d.has(k)) lines += "request.$k: ${d.opt(k)}"
+        }
+        val text = lines.joinToString("\n")
+        if (text == lastGrant) return@runCatching
+        lastGrant = text
+        for (line in lines) line.chunked(900).forEach { android.util.Log.i("Kumori", it) }
+    }
+
     private fun parse(j: JSONObject, base: String): CloudSession {
         val s = j.optJSONObject("session") ?: throw SessionException("The session service didn't describe the session.")
+        logGrant(s)
         val conns = s.optJSONArray("connectionInfo") ?: JSONArray()
         val list = (0 until conns.length()).mapNotNull { conns.optJSONObject(it) }
         // The WebRTC signaling endpoint: a wss or https entry first (RTSPS entries belong to the

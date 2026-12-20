@@ -181,6 +181,7 @@ class Player(val a:Main):StreamEngine.Listener{
                 confirm?.dismiss()
                 queueVideo.release()
                 config=StreamEngine.Config(s.width?:accepted.width,s.height?:accepted.height,s.fps?:accepted.fps,max,codec,8)
+                android.util.Log.i("Kumori","asked ${accepted.width}x${accepted.height}@${accepted.fps} as ${accepted.route}, server granted ${s.width}x${s.height}@${s.fps}")
                 a.emit("connecting")
                 a.media.paused=true
                 a.media.clear()
